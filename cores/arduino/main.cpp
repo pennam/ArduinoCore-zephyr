@@ -6,6 +6,7 @@
 
 #include "Arduino.h"
 #include "zephyr/kernel.h"
+#include <zephyr/sys/math_extras.h>
 #include <cstdint>
 #ifdef CONFIG_LLEXT
 #include <zephyr/llext/symbol.h>
@@ -73,10 +74,95 @@ static void __libc_init_array(void) {
 	}
 }
 
-extern "C" __attribute__((section(".entry_point"), used)) void entry_point(struct k_heap *stack,
-																		   size_t stack_size) {
-	(void)stack;
-	(void)stack_size; // unused
+/*
+ * Static mode heap: the sketch .data/.bss sit at the start of the loader's
+ * llext heap region, which the loader passes to entry_point() and does not use
+ * in this mode. The rest of the region becomes a k_heap for malloc() & co,
+ * which fall back to the loader's libc heap when it is full. Static sketches
+ * are linked with --wrap=malloc,free,calloc,realloc, and syms-static.ld
+ * (extra/build.sh) provides the loader's libc functions as __loader_*: the
+ * __real_* names can't be used, --wrap maps them back to the llext_wrappers.c
+ * trampolines. In the dynamic mode nothing references these functions and the
+ * linker drops them.
+ */
+extern "C" {
+void *__loader_malloc(size_t size);
+void __loader_free(void *ptr);
+void *__loader_calloc(size_t nmemb, size_t size);
+void *__loader_realloc(void *ptr, size_t size);
+}
+
+static struct k_heap *sketch_heap;
+static uintptr_t sketch_heap_start, sketch_heap_end;
+
+static bool in_sketch_heap(void *ptr) {
+	return (uintptr_t)ptr >= sketch_heap_start && (uintptr_t)ptr < sketch_heap_end;
+}
+
+static void *sketch_heap_alloc(size_t size) {
+	return sketch_heap ? k_heap_alloc(sketch_heap, size, K_NO_WAIT) : NULL;
+}
+
+extern "C" void *__wrap_malloc(size_t size) {
+	void *ptr = sketch_heap_alloc(size);
+
+	return ptr ? ptr : __loader_malloc(size);
+}
+
+extern "C" void __wrap_free(void *ptr) {
+	if (in_sketch_heap(ptr)) {
+		k_heap_free(sketch_heap, ptr);
+	} else {
+		__loader_free(ptr);
+	}
+}
+
+extern "C" void *__wrap_calloc(size_t nmemb, size_t size) {
+	size_t total;
+
+	if (size_mul_overflow(nmemb, size, &total)) {
+		return NULL;
+	}
+
+	void *ptr = sketch_heap_alloc(total);
+
+	return ptr ? memset(ptr, 0, total) : __loader_calloc(nmemb, size);
+}
+
+extern "C" void *__wrap_realloc(void *ptr, size_t size) {
+	if (!ptr) {
+		return __wrap_malloc(size);
+	}
+	if (!size) {
+		__wrap_free(ptr);
+		return NULL;
+	}
+	if (!in_sketch_heap(ptr)) {
+		return __loader_realloc(ptr, size);
+	}
+
+	// k_heap_realloc(K_NO_WAIT) inlined: loaders don't link k_heap_realloc
+	k_spinlock_key_t key = k_spin_lock(&sketch_heap->lock);
+	size_t old_size = sys_heap_usable_size(&sketch_heap->heap, ptr);
+	void *new_ptr = sys_heap_aligned_realloc(&sketch_heap->heap, ptr, 0, size);
+
+	k_spin_unlock(&sketch_heap->lock, key);
+	if (new_ptr) {
+		return new_ptr;
+	}
+
+	// the sketch heap is full: move the block to the loader's libc heap
+	new_ptr = __loader_malloc(size);
+	if (new_ptr) {
+		memcpy(new_ptr, ptr, old_size);
+		k_heap_free(sketch_heap, ptr);
+	}
+	return new_ptr;
+}
+
+extern "C" __attribute__((section(".entry_point"), used)) void entry_point(struct k_heap *heap,
+																		   size_t heap_size) {
+	(void)heap_size; // the region bounds come from the linker symbols below
 
 	// copy .data in the right place
 	// .bss should already be in the right place
@@ -99,6 +185,19 @@ extern "C" __attribute__((section(".entry_point"), used)) void entry_point(struc
 
 	memcpy(&_sdata, &_sidata, (uintptr_t)&_edata - (uintptr_t)&_sdata);
 	memset(&_sbss, 0, (uintptr_t)&_ebss - (uintptr_t)&_sbss);
+
+	// the free part of the region becomes the sketch heap (after .bss is cleared:
+	// the variables above live there)
+	uintptr_t start = ROUND_UP((uintptr_t)&_ebss, 8);
+	uintptr_t end = (uintptr_t)&kheap_llext_heap + (uintptr_t)&kheap_llext_heap_size;
+
+	if (end > start && end - start >= 256) {
+		k_heap_init(heap, (void *)start, end - start);
+		sketch_heap_start = start;
+		sketch_heap_end = end;
+		sketch_heap = heap;
+	}
+
 	__libc_init_array();
 	main();
 }

@@ -17,3 +17,6 @@ PROVIDE(kheap__system_heap_size = 0x10000000);
 
 PROVIDE(kheap_llext_heap = 0x60000000);
 PROVIDE(kheap_llext_heap_size = 0x10000000);
+
+/* called by the static entry_point(), not exported to llext */
+PROVIDE(k_heap_init = 0x70000000);

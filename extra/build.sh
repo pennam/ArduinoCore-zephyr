@@ -210,10 +210,10 @@ extra/gen_provides.py "${LOADER_ELF}" -LF \
 	"*sketch_max_size=_sketch_max_size" \
 	"*loader_base_addr=_loader_start" \
 	"*loader_max_size=_loader_max_size" \
-	"malloc=__wrap_malloc" \
-	"free=__wrap_free" \
-	"realloc=__wrap_realloc" \
-	"calloc=__wrap_calloc" \
+	"malloc=__loader_malloc" \
+	"free=__loader_free" \
+	"realloc=__loader_realloc" \
+	"calloc=__loader_calloc" \
 	"random=__wrap_random" > ${VARIANT_DIR}/syms-static.ld
 
 cmake -P extra/gen_arduino_files.cmake $variant
