@@ -86,12 +86,18 @@ static void __libc_init_array(void) {
  * __loader_*: the __real_* names can't be used, --wrap maps them back to the
  * llext_wrappers.c trampolines.
  *
- * Only the sys_heap functions that the loader's libc malloc uses are called,
- * so every loader has them (k_heap_init, for one, may be inlined away), and
- * blocks get the same alignment as the loader's malloc() returns. The heap is
- * set up on first use rather than in entry_point(), which is also linked in
- * the dynamic mode where these functions are not exported; there nothing
- * references the code below and the linker drops it.
+ * Only sys_heap functions that the loader links for its own libc malloc are
+ * called (k_heap_init, for one, may be missing), and blocks get the alignment
+ * of the loader's malloc(). Like the loader's malloc(), the heap is guarded by
+ * a mutex: no interrupt locking, not for use in ISRs. It is set up on first
+ * use rather than in entry_point(), which is also linked in the dynamic mode
+ * where these functions are not exported; there nothing references the code
+ * below and the linker drops it.
+ *
+ * free() and realloc() pick the heap by address, so loader allocations (e.g.
+ * strdup()) can be freed by the sketch. The opposite does not work: a block of
+ * the sketch heap must not be freed by loader code. realloc() of a loader block
+ * stays in the loader heap.
  */
 extern "C" {
 void *__loader_malloc(size_t size);
@@ -101,13 +107,15 @@ void *__loader_realloc(void *ptr, size_t size);
 }
 
 static constexpr size_t sketch_heap_align = alignof(std::max_align_t);
+/* smaller tails are not worth a heap */
+static constexpr size_t sketch_heap_min_size = 256;
 
 static struct sys_heap sketch_heap;
-static struct k_spinlock sketch_heap_lock;
+K_MUTEX_DEFINE(sketch_heap_mutex);
 static uintptr_t sketch_heap_start, sketch_heap_end;
 static bool sketch_heap_inited;
 
-/* called with sketch_heap_lock held */
+/* called with sketch_heap_mutex held */
 static bool sketch_heap_ready(void) {
 	if (!sketch_heap_inited) {
 		extern uintptr_t _ebss;
@@ -116,7 +124,7 @@ static bool sketch_heap_ready(void) {
 		uintptr_t start = ROUND_UP((uintptr_t)&_ebss, sketch_heap_align);
 		uintptr_t end = (uintptr_t)&kheap_llext_heap + (uintptr_t)&kheap_llext_heap_size;
 
-		if (end > start && end - start >= 256) {
+		if (end > start && end - start >= sketch_heap_min_size) {
 			sys_heap_init(&sketch_heap, (void *)start, end - start);
 			sketch_heap_start = start;
 			sketch_heap_end = end;
@@ -132,19 +140,17 @@ static bool in_sketch_heap(void *ptr) {
 }
 
 static void *sketch_heap_alloc(size_t size) {
-	k_spinlock_key_t key = k_spin_lock(&sketch_heap_lock);
+	k_mutex_lock(&sketch_heap_mutex, K_FOREVER);
 	void *ptr = sketch_heap_ready() ? sys_heap_aligned_alloc(&sketch_heap, sketch_heap_align, size)
 									: NULL;
-
-	k_spin_unlock(&sketch_heap_lock, key);
+	k_mutex_unlock(&sketch_heap_mutex);
 	return ptr;
 }
 
 static void sketch_heap_free(void *ptr) {
-	k_spinlock_key_t key = k_spin_lock(&sketch_heap_lock);
-
+	k_mutex_lock(&sketch_heap_mutex, K_FOREVER);
 	sys_heap_free(&sketch_heap, ptr);
-	k_spin_unlock(&sketch_heap_lock, key);
+	k_mutex_unlock(&sketch_heap_mutex);
 }
 
 extern "C" void *__wrap_malloc(size_t size) {
@@ -163,12 +169,8 @@ extern "C" void __wrap_free(void *ptr) {
 
 extern "C" void *__wrap_calloc(size_t nmemb, size_t size) {
 	size_t total;
-
-	if (size_mul_overflow(nmemb, size, &total)) {
-		return NULL;
-	}
-
-	void *ptr = sketch_heap_alloc(total);
+	/* on overflow the loader's calloc() fails and sets errno */
+	void *ptr = size_mul_overflow(nmemb, size, &total) ? NULL : sketch_heap_alloc(total);
 
 	return ptr ? memset(ptr, 0, total) : __loader_calloc(nmemb, size);
 }
@@ -185,11 +187,10 @@ extern "C" void *__wrap_realloc(void *ptr, size_t size) {
 		return __loader_realloc(ptr, size);
 	}
 
-	k_spinlock_key_t key = k_spin_lock(&sketch_heap_lock);
+	k_mutex_lock(&sketch_heap_mutex, K_FOREVER);
 	size_t old_size = sys_heap_usable_size(&sketch_heap, ptr);
 	void *new_ptr = sys_heap_aligned_realloc(&sketch_heap, ptr, sketch_heap_align, size);
-
-	k_spin_unlock(&sketch_heap_lock, key);
+	k_mutex_unlock(&sketch_heap_mutex);
 	if (new_ptr) {
 		return new_ptr;
 	}
@@ -197,7 +198,7 @@ extern "C" void *__wrap_realloc(void *ptr, size_t size) {
 	/* the sketch heap is full: move the block to the loader's libc heap */
 	new_ptr = __loader_malloc(size);
 	if (new_ptr) {
-		memcpy(new_ptr, ptr, old_size);
+		memcpy(new_ptr, ptr, MIN(old_size, size));
 		sketch_heap_free(ptr);
 	}
 	return new_ptr;
