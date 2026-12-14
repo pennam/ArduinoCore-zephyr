@@ -4,8 +4,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <zephyr/dt-bindings/pwm/pwm.h>
-
 &zephyr_udc0 {
 	status = "okay";
 	board_cdc_acm_uart: board_cdc_acm_uart {
